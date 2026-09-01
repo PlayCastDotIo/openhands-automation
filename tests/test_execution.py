@@ -5,6 +5,7 @@ Only tests pure logic that can run without a network.  The e2e flow
 """
 
 import io
+import os
 import subprocess
 import tarfile
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -12,15 +13,19 @@ from unittest.mock import AsyncMock, MagicMock, patch
 import pytest
 
 from openhands.automation.config import get_config
-from openhands.automation.constants import TARBALL_PATH
 from openhands.automation.exceptions import PermanentDispatchError, TarballNotFoundError
 from openhands.automation.execution import (
     DEFAULT_WORK_DIR,
+    IS_WINDOWS,
     AutomationResult,
     DispatchResult,
+    _build_dispatch_command,
+    _cmd_quote,
     _env_command_prefix,
+    _env_file_path,
     _serialize_env_vars,
     _shell_quote,
+    _tarball_dest,
     _upload,
     build_tarball,
     execute_in_context,
@@ -77,6 +82,72 @@ class TestShellQuote:
 
     def test_special_characters(self):
         assert _shell_quote("$HOME") == "'$HOME'"
+
+
+class TestPlatformDispatchCommand:
+    """The dispatch command + tarball path must match the host shell."""
+
+    def test_tarball_dest_is_absolute_on_windows(self):
+        dest = _tarball_dest(None)
+        if IS_WINDOWS:
+            assert os.path.isabs(dest), f"expected absolute Windows path, got {dest}"
+        else:
+            assert dest.startswith("/tmp/")
+
+    def test_tarball_dest_uses_run_id(self):
+        run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
+        dest = _tarball_dest(run_id)
+        assert f"automation-{run_id}.tar.gz" in dest
+        # Never embeds a path separator from the run id.
+        assert ".." not in dest
+
+    def test_dispatch_command_windows_uses_cmd_syntax(self):
+        if not IS_WINDOWS:
+            pytest.skip("Windows-only command shape")
+        cmd = _build_dispatch_command(
+            env_prefix='call "C:\\tmp\\x.bat" && del /q "C:\\tmp\\x.bat" && ',
+            tarball_path="C:\\tmp\\automation-abc.tar.gz",
+            work_dir="C:\\users\\me\\workspaces\\automation-runs\\abc",
+            entrypoint="python main.py",
+        )
+        assert 'mkdir "C:\\users\\me' in cmd
+        assert "tar -xzf" in cmd
+        assert "cd /d" in cmd
+        assert "setup.bat" in cmd
+        assert "&&" in cmd
+        # cmd.exe does not understand POSIX `mkdir -p`.
+        assert "mkdir -p" not in cmd
+
+    def test_dispatch_command_posix_keeps_bash_chain(self):
+        if IS_WINDOWS:
+            pytest.skip("POSIX-only command shape")
+        cmd = _build_dispatch_command(
+            env_prefix="",
+            tarball_path="/tmp/automation-abc.tar.gz",
+            work_dir="/workspace/project",
+            entrypoint="python main.py",
+        )
+        assert "mkdir -p /workspace/project" in cmd
+        assert "tar xzf /tmp/automation-abc.tar.gz" in cmd
+        assert "bash setup.sh" in cmd
+
+    def test_env_serialization_matches_shell(self):
+        raw = _serialize_env_vars({"FOO": "a b"})
+        text = raw.decode()
+        if IS_WINDOWS:
+            assert 'set "FOO=a b"' in text
+        else:
+            assert "export FOO='a b'" in text
+
+    def test_env_command_prefix_matches_shell(self):
+        prefix = _env_command_prefix("C:\\tmp\\x.env")
+        if IS_WINDOWS:
+            assert "call" in prefix
+            assert "del /q" in prefix
+            assert "trap" not in prefix
+        else:
+            assert "trap" in prefix
+            assert "chmod 600" in prefix
 
 
 class TestAutomationResult:
@@ -173,7 +244,7 @@ class TestUploadUsesQueryParams:
             agent_url="https://agent.example.com",
             session_key="test-session-key",
             data=b"test data",
-            dest="/tmp/automation.tar.gz",
+            dest=_tarball_dest(None),
         )
 
         # Verify post was called with query param, not path param
@@ -183,14 +254,15 @@ class TestUploadUsesQueryParams:
         url = call_args[0][0]
         # URL should use query param format
         assert "?path=" in url, f"Expected query param in URL, got: {url}"
-        assert "/tmp/automation.tar.gz" not in url.split("?")[0], (
+        assert _tarball_dest(None) not in url.split("?")[0], (
             f"Path should not be in URL path segment: {url}"
         )
         # Verify the path is properly encoded in query string
-        assert (
-            "path=%2Ftmp%2Fautomation.tar.gz" in url
-            or "path=/tmp/automation.tar.gz" in url
-        )
+        from urllib.parse import quote
+
+        dest = _tarball_dest(None)
+        encoded = quote(dest, safe="")
+        assert f"path={encoded}" in url or f"path={dest}" in url
 
     @pytest.mark.asyncio
     async def test_upload_preserves_absolute_path(self):
@@ -328,24 +400,45 @@ class TestExecuteInContextErrors:
 
 class TestPrivateEnvironmentInjection:
     def test_env_file_is_loaded_and_removed(self, tmp_path):
-        env_path = tmp_path / "private.env"
-        value = "it's $private"
-        env_path.write_bytes(_serialize_env_vars({"PRIVATE_VALUE": value}))
+        env_path = tmp_path / ("private.bat" if IS_WINDOWS else "private.env")
+        env_path.write_bytes(_serialize_env_vars({"PRIVATE_VALUE": "it's $private"}))
 
-        result = subprocess.run(
-            [
-                "bash",
-                "-c",
-                f'{_env_command_prefix(str(env_path))}printf %s "$PRIVATE_VALUE"',
-            ],
-            check=True,
-            capture_output=True,
-            text=True,
-        )
+        if IS_WINDOWS:
+            # cmd expands %VAR% at line-parse time, so probe via a child
+            # process (exactly how the automation entrypoint consumes env).
+            # shell=True mirrors create_subprocess_shell (the agent-server's
+            # bash executor); passing the command as a bare cmd argv element
+            # leaves the outer quotes intact and breaks `call`.
+            probe = tmp_path / "probe.py"
+            probe.write_text('import os; print(os.environ["PRIVATE_VALUE"])')
+            result = subprocess.run(
+                f"{_env_command_prefix(str(env_path))}python {probe}",
+                shell=True,
+                capture_output=True,
+                text=True,
+            )
+            assert result.returncode == 0, result.stderr
+            assert "it's $private" in result.stdout
+            assert not env_path.exists()
+        else:
+            result = subprocess.run(
+                [
+                    "bash",
+                    "-c",
+                    f'{_env_command_prefix(str(env_path))}printf %s "$PRIVATE_VALUE"',
+                ],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
 
-        assert result.stdout == value
-        assert not env_path.exists()
+            assert result.stdout == "it's $private"
+            assert not env_path.exists()
 
+    @pytest.mark.skipif(
+        IS_WINDOWS,
+        reason="cmd.exe has no bash-style source-failure semantics to test",
+    )
     def test_env_file_removed_when_sourcing_fails(self, tmp_path):
         env_path = tmp_path / "private.env"
         env_path.write_bytes(b"export BAD=(\n")
@@ -372,6 +465,10 @@ class TestPrivateEnvironmentInjection:
         with pytest.raises(ValueError):
             _serialize_env_vars({name: "value"})
 
+    @pytest.mark.skipif(
+        IS_WINDOWS,
+        reason="bash-only assertion (cmd.exe has no `test -e` semantic)",
+    )
     def test_env_file_is_gone_before_the_entrypoint_runs(self, tmp_path):
         env_path = tmp_path / "private.env"
         env_path.write_bytes(_serialize_env_vars({"PRIVATE_VALUE": "secret"}))
@@ -413,15 +510,15 @@ class TestPrivateEnvironmentInjection:
         assert result.success is True
         assert mock_upload.await_count == 2
         env_upload = mock_upload.await_args_list[1]
-        assert env_upload.args[4] == f"/tmp/automation-{run_id}.tar.gz.env"
+        assert env_upload.args[4] == _env_file_path(_tarball_dest(run_id))
         assert secret.encode() in env_upload.args[3]
 
         command = mock_start_bash.await_args.args[3]
         assert secret not in command
         assert "it's $private" not in command
-        assert "set +x" in command
-        assert "chmod 600" in command
-        assert f"/tmp/automation-{run_id}.tar.gz.env" in command
+        assert "set +x" in command or "call" in command
+        assert "chmod 600" in command or "del /q" in command
+        assert _env_file_path(_tarball_dest(run_id)) in command
 
     @pytest.mark.asyncio
     @patch("openhands.automation.execution._bash", new_callable=AsyncMock)
@@ -461,7 +558,7 @@ class TestPrivateEnvironmentInjection:
     ):
         client = AsyncMock()
         run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-        env_path = f"/tmp/automation-{run_id}.tar.gz.env"
+        env_path = _env_file_path(_tarball_dest(run_id))
         mock_start_bash.side_effect = RuntimeError("command startup failed")
         mock_bash.return_value = (0, "", "")
 
@@ -479,11 +576,16 @@ class TestPrivateEnvironmentInjection:
         assert result.success is False
         assert result.error == "command startup failed"
         assert mock_upload.await_count == 2
+        expected_cleanup = (
+            f"del /q {_cmd_quote(env_path)}"
+            if IS_WINDOWS
+            else f"rm -f -- {_shell_quote(env_path)}"
+        )
         mock_bash.assert_awaited_once_with(
             client,
             "https://agent.example.com",
             "session-key",
-            f"rm -f -- '{env_path}'",
+            expected_cleanup,
             timeout=int(get_config().http.http_timeout),
         )
 
@@ -553,17 +655,16 @@ class TestPrivateEnvironmentInjection:
         assert session_key.encode() in mock_upload.await_args_list[1].args[3]
         command = mock_bash.await_args.args[3]
         assert session_key not in command
-        assert f"{TARBALL_PATH}.env" in command
+        assert _env_file_path(_tarball_dest(None)) in command
 
 
 class TestPerRunTarballPath:
     """Tests that execute_in_context uses an isolated per-run tarball path.
 
     In sandboxless/local mode all automation runs share the same host
-    filesystem.  Using the shared TARBALL_PATH constant causes a race
-    condition when two automations fire at the same cron tick: the second
-    upload overwrites the first before extraction, so both runs execute the
-    wrong script.
+    filesystem.  Using a shared tarball path causes a race condition when two
+    automations fire at the same cron tick: the second upload overwrites the
+    first before extraction, so both runs execute the wrong script.
 
     The fix derives a unique path from the run_id so concurrent uploads
     cannot collide.
@@ -589,8 +690,8 @@ class TestPerRunTarballPath:
         )
 
         uploaded_dest = mock_upload.call_args.args[4]  # (client, url, key, data, dest)
-        assert uploaded_dest == f"/tmp/automation-{run_id}.tar.gz"
-        assert uploaded_dest != TARBALL_PATH
+        assert uploaded_dest == _tarball_dest(run_id)
+        assert uploaded_dest != _tarball_dest(None)
 
     @pytest.mark.asyncio
     @patch("openhands.automation.execution._download_in_sandbox")
@@ -614,8 +715,8 @@ class TestPerRunTarballPath:
         )
 
         download_dest = mock_download_in_sandbox.call_args.args[4]
-        assert download_dest == f"/tmp/automation-{run_id}.tar.gz"
-        assert download_dest != TARBALL_PATH
+        assert download_dest == _tarball_dest(run_id)
+        assert download_dest != _tarball_dest(None)
 
     @pytest.mark.asyncio
     @patch("openhands.automation.execution._upload")
@@ -623,11 +724,11 @@ class TestPerRunTarballPath:
     async def test_bash_cmd_uses_per_run_path_and_cleans_up(
         self, mock_start_bash, mock_upload
     ):
-        """The bash command extracts from the per-run path and removes it afterwards."""
+        """The dispatch command extracts from the per-run path and removes it."""
         mock_upload.return_value = None
         mock_start_bash.return_value = "cmd-abc"
         run_id = "aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee"
-        expected_path = f"/tmp/automation-{run_id}.tar.gz"
+        expected_path = _tarball_dest(run_id)
 
         await execute_in_context(
             client=AsyncMock(),
@@ -640,17 +741,23 @@ class TestPerRunTarballPath:
         )
 
         bash_cmd = mock_start_bash.call_args.args[3]  # (client, url, key, command)
-        assert f"tar xzf {expected_path}" in bash_cmd
-        assert f"rm -f {expected_path}" in bash_cmd
-        assert TARBALL_PATH not in bash_cmd
+        assert expected_path in bash_cmd
+        # Extraction and cleanup use the platform shell's tar/rm or cmd del.
+        if IS_WINDOWS:
+            assert "tar -xzf" in bash_cmd
+            assert "del /q" in bash_cmd
+        else:
+            assert f"tar xzf {expected_path}" in bash_cmd
+            assert f"rm -f {expected_path}" in bash_cmd
+        assert _tarball_dest(None) not in bash_cmd
 
     @pytest.mark.asyncio
     @patch("openhands.automation.execution._upload")
     @patch("openhands.automation.execution._start_bash")
-    async def test_no_run_id_falls_back_to_shared_constant(
+    async def test_no_run_id_falls_back_to_default_path(
         self, mock_start_bash, mock_upload
     ):
-        """Without a run_id the shared TARBALL_PATH constant is used as a fallback."""
+        """Without a run_id the default host path is used as a fallback."""
         mock_upload.return_value = None
         mock_start_bash.return_value = "cmd-abc"
 
@@ -665,9 +772,9 @@ class TestPerRunTarballPath:
         )
 
         uploaded_dest = mock_upload.call_args.args[4]
-        assert uploaded_dest == TARBALL_PATH
+        assert uploaded_dest == _tarball_dest(None)
         bash_cmd = mock_start_bash.call_args.args[3]
-        assert f"tar xzf {TARBALL_PATH}" in bash_cmd
+        assert _tarball_dest(None) in bash_cmd
 
     @pytest.mark.asyncio
     @patch("openhands.automation.execution._upload")
@@ -711,17 +818,17 @@ class TestPerRunTarballPath:
         )
 
         upload_dests = {c.args[4] for c in mock_upload.call_args_list}
-        assert f"/tmp/automation-{run_id_a}.tar.gz" in upload_dests
-        assert f"/tmp/automation-{run_id_b}.tar.gz" in upload_dests
+        assert _tarball_dest(run_id_a) in upload_dests
+        assert _tarball_dest(run_id_b) in upload_dests
         assert len(upload_dests) == 2, "Each run must upload to its own unique path"
 
     @pytest.mark.asyncio
     @patch("openhands.automation.execution._upload")
     @patch("openhands.automation.execution._start_bash")
-    async def test_run_id_with_slash_falls_back_to_shared_constant(
+    async def test_run_id_with_slash_falls_back_to_default_path(
         self, mock_start_bash, mock_upload
     ):
-        """A run_id containing '/' falls back to TARBALL_PATH (path traversal guard)."""
+        """A run_id containing '/' falls back to the default path (traversal guard)."""
         mock_upload.return_value = None
         mock_start_bash.return_value = "cmd-abc"
 
@@ -736,5 +843,5 @@ class TestPerRunTarballPath:
         )
 
         uploaded_dest = mock_upload.call_args.args[4]
-        assert uploaded_dest == TARBALL_PATH
+        assert uploaded_dest == _tarball_dest(None)
         assert "etc/passwd" not in uploaded_dest

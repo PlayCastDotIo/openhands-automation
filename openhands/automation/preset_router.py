@@ -104,6 +104,7 @@ def _load_prompt_preset_files() -> dict[str, str]:
         _PROMPT_PRESET_CACHE = {
             "main.py": (PROMPT_PRESET_DIR / "sdk_main.py").read_text(),
             "setup.sh": (PROMPT_PRESET_DIR / "setup.sh").read_text(),
+            "setup.bat": (PROMPT_PRESET_DIR / "setup.bat").read_text(),
             "finish_tool_hook.py": SHARED_FINISH_TOOL_HOOK.read_text(),
         }
     return _PROMPT_PRESET_CACHE
@@ -119,6 +120,7 @@ def _load_plugin_preset_files() -> dict[str, str]:
         _PLUGIN_PRESET_CACHE = {
             "main.py": (PLUGIN_PRESET_DIR / "sdk_main.py").read_text(),
             "setup.sh": (PLUGIN_PRESET_DIR / "setup.sh").read_text(),
+            "setup.bat": (PLUGIN_PRESET_DIR / "setup.bat").read_text(),
             "finish_tool_hook.py": SHARED_FINISH_TOOL_HOOK.read_text(),
         }
     return _PLUGIN_PRESET_CACHE
@@ -255,6 +257,7 @@ def _generate_tarball(prompt: str, repos: list[RepoSource] | None = None) -> byt
         )
         _add_file_to_tar(tar, "prompt.txt", prompt)
         _add_file_to_tar(tar, "setup.sh", preset_files["setup.sh"], mode=0o755)
+        _add_file_to_tar(tar, "setup.bat", preset_files["setup.bat"])
 
         # Add repos config if repos specified (SDK workspace handles cloning)
         if repos:
@@ -803,6 +806,7 @@ def _generate_plugin_tarball(
         )
         _add_file_to_tar(tar, "prompt.txt", prompt)
         _add_file_to_tar(tar, "setup.sh", preset_files["setup.sh"], mode=0o755)
+        _add_file_to_tar(tar, "setup.bat", preset_files["setup.bat"])
 
         if variants is not None:
             experiment_config = {

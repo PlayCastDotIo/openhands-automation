@@ -144,6 +144,24 @@ class TestPresetFileSyntax:
             "setup.sh doesn't look like a valid shell script"
         )
 
+    def test_prompt_preset_setup_bat_exists(self):
+        """Verify prompt setup.bat exists and is non-empty (Windows host)."""
+        setup_bat_path = PRESETS_DIR / "prompt" / "setup.bat"
+        assert setup_bat_path.exists(), f"Preset file not found: {setup_bat_path}"
+        assert len(setup_bat_path.read_text()) > 0, "setup.bat is empty"
+        assert "openhands-sdk==" in setup_bat_path.read_text(), (
+            "setup.bat must install the SDK"
+        )
+
+    def test_plugin_preset_setup_bat_exists(self):
+        """Verify plugin setup.bat exists and is non-empty (Windows host)."""
+        setup_bat_path = PRESETS_DIR / "plugin" / "setup.bat"
+        assert setup_bat_path.exists(), f"Preset file not found: {setup_bat_path}"
+        assert len(setup_bat_path.read_text()) > 0, "setup.bat is empty"
+        assert "openhands-sdk==" in setup_bat_path.read_text(), (
+            "setup.bat must install the SDK"
+        )
+
     def test_shared_finish_tool_hook_syntax(self):
         """Verify shared finish-tool hook helper has valid Python syntax."""
         helper_path = PRESETS_DIR / "finish_tool_hook.py"

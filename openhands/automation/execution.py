@@ -7,8 +7,10 @@ extract it, run setup, run the entrypoint, tear down.
 import asyncio
 import io
 import logging
+import os
 import re
 import tarfile
+import tempfile
 from typing import Any
 
 import httpx
@@ -22,7 +24,6 @@ from tenacity import (
 )
 
 from openhands.automation.config import get_config
-from openhands.automation.constants import TARBALL_PATH
 from openhands.automation.exceptions import PermanentDispatchError, TarballNotFoundError
 from openhands.automation.utils import log_extra
 from openhands.automation.utils.sandbox import delete_sandbox
@@ -34,6 +35,35 @@ DEFAULT_WORK_DIR = "/workspace/project"
 
 logger = logging.getLogger(__name__)
 _ENV_VAR_NAME_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+
+# The automation service runs on the host and dispatches to the local
+# agent-server in local mode (Windows included). The agent-server's
+# /api/bash executes commands via ``cmd.exe`` on Windows and a POSIX shell
+# elsewhere, so the command chain we build must match the host shell.
+IS_WINDOWS = os.name == "nt"
+
+
+def _is_valid_run_id(run_id: str) -> bool:
+    """Run ids are UUIDs; reject anything carrying a path separator."""
+    return "/" not in run_id and "\\" not in run_id
+
+
+def _tarball_dest(run_id: str | None) -> str:
+    """Return the per-run tarball destination path on the host.
+
+    POSIX hosts use ``/tmp`` (the historical contract the sandbox expects).
+    Windows has no ``/tmp``; anchor in the system temp dir so the path is a
+    real absolute Windows path (a bare ``/tmp/...`` is not absolute on
+    Windows and the agent-server rejects it).
+    """
+    name = (
+        f"automation-{run_id}.tar.gz"
+        if run_id and _is_valid_run_id(run_id)
+        else "automation.tar.gz"
+    )
+    if IS_WINDOWS:
+        return os.path.join(tempfile.gettempdir(), name)
+    return f"/tmp/{name}"
 
 
 def _is_rate_limit_error(exc: BaseException) -> bool:
@@ -378,11 +408,7 @@ async def execute_in_context(
     # Use a per-run tarball path to avoid collisions when multiple automations
     # run concurrently on a shared filesystem (sandboxless/local mode).
     # Guard against path separators in run_id before embedding it in a shell command.
-    tarball_path = (
-        f"/tmp/automation-{run_id}.tar.gz"
-        if run_id and "/" not in run_id
-        else TARBALL_PATH
-    )
+    tarball_path = _tarball_dest(run_id)
     env_path: str | None = None
 
     try:
@@ -398,7 +424,7 @@ async def execute_in_context(
 
         env_prefix = ""
         if env_vars:
-            env_path = f"{tarball_path}.env"
+            env_path = _env_file_path(tarball_path)
             await _upload(
                 client,
                 agent_url,
@@ -408,13 +434,11 @@ async def execute_in_context(
             )
             env_prefix = _env_command_prefix(env_path)
 
-        cmd = (
-            f"{env_prefix}mkdir -p {work_dir}"
-            f" && tar xzf {tarball_path} -C {work_dir}"
-            f" && rm -f {tarball_path}"
-            f" && cd {work_dir}"
-            f" && ([ ! -f setup.sh ] || bash setup.sh)"
-            f" && {entrypoint}"
+        cmd = _build_dispatch_command(
+            env_prefix=env_prefix,
+            tarball_path=tarball_path,
+            work_dir=work_dir,
+            entrypoint=entrypoint,
         )
 
         logger.info("Starting entrypoint: %s", entrypoint, extra=_log_ctx())
@@ -443,11 +467,16 @@ async def execute_in_context(
     finally:
         if env_path is not None:
             try:
+                cleanup_cmd = (
+                    f"del /q {_cmd_quote(env_path)}"
+                    if IS_WINDOWS
+                    else f"rm -f -- {_shell_quote(env_path)}"
+                )
                 exit_code, _, stderr = await _bash(
                     client,
                     agent_url,
                     session_key,
-                    f"rm -f -- {_shell_quote(env_path)}",
+                    cleanup_cmd,
                     timeout=int(get_config().http.http_timeout),
                 )
                 if exit_code != 0:
@@ -554,17 +583,17 @@ async def run_automation(
             if isinstance(tarball_source, bytes):
                 logger.info("Uploading tarball to sandbox", extra=_log_ctx())
                 await _upload(
-                    client, agent_url, session_key, tarball_source, TARBALL_PATH
+                    client, agent_url, session_key, tarball_source, _tarball_dest(None)
                 )
             else:
                 logger.info("Downloading tarball in sandbox from URL", extra=_log_ctx())
                 await _download_in_sandbox(
-                    client, agent_url, session_key, tarball_source, TARBALL_PATH
+                    client, agent_url, session_key, tarball_source, _tarball_dest(None)
                 )
 
             env_prefix = ""
             if env_vars:
-                env_path = f"{TARBALL_PATH}.env"
+                env_path = _env_file_path(_tarball_dest(None))
                 await _upload(
                     client,
                     agent_url,
@@ -574,12 +603,11 @@ async def run_automation(
                 )
                 env_prefix = _env_command_prefix(env_path)
 
-            cmd = (
-                f"{env_prefix}mkdir -p {work_dir}"
-                f" && tar xzf {TARBALL_PATH} -C {work_dir}"
-                f" && cd {work_dir}"
-                f" && ([ ! -f setup.sh ] || bash setup.sh)"
-                f" && {entrypoint}"
+            cmd = _build_dispatch_command(
+                env_prefix=env_prefix,
+                tarball_path=_tarball_dest(None),
+                work_dir=work_dir,
+                entrypoint=entrypoint,
             )
 
             logger.info("Executing entrypoint: %s", entrypoint, extra=_log_ctx())
@@ -626,16 +654,33 @@ def _shell_quote(s: str) -> str:
     return "'" + s.replace("'", "'\\''") + "'"
 
 
+def _cmd_quote(s: str) -> str:
+    """Quote a string for cmd.exe (Windows) interpolation."""
+    return '"' + s.replace('"', '""') + '"'
+
+
 def _serialize_env_vars(env_vars: dict[str, str]) -> bytes:
     lines = []
     for name, value in env_vars.items():
         if _ENV_VAR_NAME_RE.fullmatch(name) is None:
             raise ValueError("Invalid environment variable name")
-        lines.append(f"export {name}={_shell_quote(value)}")
+        if IS_WINDOWS:
+            lines.append(f"set {_cmd_quote(f'{name}={value}')}")
+        else:
+            lines.append(f"export {name}={_shell_quote(value)}")
     return ("\n".join(lines) + "\n").encode()
 
 
+def _env_file_path(tarball_path: str) -> str:
+    """Env file lives next to the tarball; ``.bat`` on Windows for ``call``."""
+    suffix = ".bat" if IS_WINDOWS else ".env"
+    return f"{tarball_path}{suffix}"
+
+
 def _env_command_prefix(env_path: str) -> str:
+    if IS_WINDOWS:
+        quoted = _cmd_quote(env_path)
+        return f"call {quoted} && del /q {quoted} && "
     quoted_path = _shell_quote(env_path)
     cleanup = _shell_quote(f"rm -f {quoted_path}")
     return (
@@ -644,4 +689,41 @@ def _env_command_prefix(env_path: str) -> str:
         f" && . {quoted_path}"
         f" && rm -f {quoted_path}"
         f" && "
+    )
+
+
+def _build_dispatch_command(
+    env_prefix: str,
+    tarball_path: str,
+    work_dir: str,
+    entrypoint: str,
+) -> str:
+    """Build the shell command that extracts, sets up, and runs the tarball.
+
+    POSIX: a ``&&``-chained bash command (``mkdir -p``, ``tar xzf``,
+    ``bash setup.sh``). Windows: a cmd.exe chain — ``mkdir`` (no ``-p``),
+    ``tar -xzf`` (Windows 10+ ships bsdtar), ``cd /d``, and setup via a
+    ``.bat`` when present (falling back to ``bash setup.sh`` only if bash
+    exists, mirroring the POSIX contract for setups that are bash-only).
+    """
+    if IS_WINDOWS:
+        work_dir_q = _cmd_quote(work_dir)
+        tarball_q = _cmd_quote(tarball_path)
+        return (
+            f"{env_prefix}mkdir {work_dir_q}"
+            f" && tar -xzf {tarball_q} -C {work_dir_q}"
+            f" && del /q {tarball_q}"
+            f" && cd /d {work_dir_q}"
+            f" && (if exist setup.bat (call setup.bat) "
+            f"else if exist setup.sh (bash setup.sh))"
+            f" && {entrypoint}"
+        )
+
+    return (
+        f"{env_prefix}mkdir -p {work_dir}"
+        f" && tar xzf {tarball_path} -C {work_dir}"
+        f" && rm -f {tarball_path}"
+        f" && cd {work_dir}"
+        f" && ([ ! -f setup.sh ] || bash setup.sh)"
+        f" && {entrypoint}"
     )
