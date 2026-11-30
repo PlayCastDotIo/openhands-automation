@@ -4,12 +4,16 @@ version = "1.9.1"
 description = "OpenHands automation service"
 readme = "README.md"
 license = "MIT"
-requires-python = ">=3.12"
+# The SDK's Lupa dependency has no Python 3.15 Windows wheels yet.
+# Keep uvx on a supported interpreter instead of requiring a C build toolchain.
+requires-python = ">=3.12,<3.15"
 classifiers = [
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.12",
 ]
 dependencies = [
+  # SDK 1.44.1 imports acp.helpers and uses the pre-0.11 prompt contract.
+  "agent-client-protocol>=0.10.1,<0.11",
   # WebSocket transport for slack-sdk's async Socket Mode client. httpx has no
   # WebSocket client, and slack-sdk declares aiohttp only under an `optional`
   # extra that also drags in boto3/SQLAlchemy/websockets, so it is direct here.
@@ -22,6 +26,9 @@ dependencies = [
   "cloud-sql-python-connector[asyncpg]>=1.16",
   "croniter>=2",
   "fastapi>=0.115",
+  # SDK 1.44.1 imports Authlib without declaring it. FastMCP 3 supplies it;
+  # FastMCP 4 drops that dependency and makes the service crash on import.
+  "fastmcp>=3.0.0,<4.0.0",
   "google-cloud-storage>=2.18",
   "httpx>=0.27",
   "jmespath>=1.0",
